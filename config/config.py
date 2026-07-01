@@ -15,6 +15,7 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 IBGE_BASE_URL: str = os.getenv("IBGE_BASE_URL", "https://servicodados.ibge.gov.br/api/v1")
 SIDRA_BASE_URL: str = os.getenv("SIDRA_BASE_URL", "https://apisidra.ibge.gov.br")
+ARBOVIROSES_BASE_URL: str = os.getenv("ARBOVIROSES_BASE_URL", "https://apidadosabertos.saude.gov.br")
 
 REQUEST_TIMEOUT: int = int(os.getenv("REQUEST_TIMEOUT", "30"))
 REQUEST_MAX_RETRIES: int = int(os.getenv("REQUEST_MAX_RETRIES", "3"))

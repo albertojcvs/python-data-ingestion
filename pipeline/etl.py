@@ -251,6 +251,7 @@ class BaseIngestor(ABC):
 
     export_csv: bool = True
     load_strategy: Literal["append", "replace"] = "append"
+    allow_empty_result: bool = False
 
     def __init__(self, engine: Engine | None = None) -> None:
         self._engine: Engine = engine or get_engine()
@@ -294,14 +295,20 @@ class BaseIngestor(ABC):
             # Etapa 1 — Extração
             df = self.extract()
             if df.empty:
-                logger.warning("[%s] API retornou dados vazios. Ingestão cancelada.", self.__class__.__name__)
-                return IngestorResult(
-                    name=self.__class__.__name__,
-                    table=self.table_name,
-                    success=False,
-                    error="API retornou dados vazios.",
-                    duration_sec=time.monotonic() - start,
-                )
+                if self.allow_empty_result:
+                    logger.warning(
+                        "[%s] API retornou dados vazios, mas a carga vazia foi permitida.",
+                        self.__class__.__name__,
+                    )
+                else:
+                    logger.warning("[%s] API retornou dados vazios. Ingestão cancelada.", self.__class__.__name__)
+                    return IngestorResult(
+                        name=self.__class__.__name__,
+                        table=self.table_name,
+                        success=False,
+                        error="API retornou dados vazios.",
+                        duration_sec=time.monotonic() - start,
+                    )
             logger.debug("[%s] extract: %d linha(s), %d coluna(s).", self.__class__.__name__, len(df), len(df.columns))
 
             # Etapa 2 — Normalização de colunas

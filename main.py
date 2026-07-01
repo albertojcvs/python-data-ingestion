@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 
 from config.config import DB_NAME, DB_SCHEMA, DB_SERVER
 from config.database import ensure_database, ensure_schema, get_engine, test_connection
+from ingestors.arboviroses import build_arboviroses_ingestors
 from logger import setup_logging
 from pipeline.etl import IBGEIngestor, IngestorResult, Orchestrator, SIDRAIngestor
 
@@ -170,6 +171,11 @@ def build_ingestors() -> list:
             tabela="3543",   # ← era 7165 (inválido), agora 3543
             nivel="n3",
         ),
+
+        # ------------------------------------------------------------------
+        # Arboviroses — Ministério da Saúde
+        # ------------------------------------------------------------------
+        *build_arboviroses_ingestors(),
     ]
 
 

@@ -27,6 +27,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from config.config import (
+    ARBOVIROSES_BASE_URL,
     IBGE_BASE_URL,
     REQUEST_BACKOFF_FACTOR,
     REQUEST_MAX_RETRIES,
@@ -41,6 +42,7 @@ __all__ = [
     "APIHTTPError",
     "APITimeoutError",
     "APIConnectionError",
+    "ArbovirosesClient",
     "IBGEClient",
     "SIDRAClient",
 ]
@@ -527,3 +529,134 @@ class SIDRAClient(BaseAPIClient):
         )
 
         return data
+
+
+# ---------------------------------------------------------------------------
+# Arboviroses Client
+# ---------------------------------------------------------------------------
+
+class ArbovirosesClient(BaseAPIClient):
+    """
+    Cliente para a API pública de arboviroses do Ministério da Saúde.
+
+    Endpoints suportados:
+        GET /arboviroses/zikavirus
+        GET /arboviroses/dengue
+        GET /arboviroses/chikungunya
+        GET /arboviroses/febre-amarela-humanos-primatas-nao-humanos
+    """
+
+    ROUTES: dict[str, str] = {
+        "zika": "/arboviroses/zikavirus",
+        "dengue": "/arboviroses/dengue",
+        "chikungunya": "/arboviroses/chikungunya",
+        "febre_amarela": "/arboviroses/febre-amarela-humanos-primatas-nao-humanos",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(ARBOVIROSES_BASE_URL)
+
+    def health_check(self) -> bool:
+        """
+        Verifica disponibilidade da API consultando um registro de zika.
+
+        A resposta pode vir vazia em alguns recortes, então a verificação
+        considera apenas a ausência de erro HTTP como sinal de saúde.
+        """
+        try:
+            self.get_casos("zika", limit=1, offset=0)
+            logger.info("Arboviroses health_check → OK")
+            return True
+        except APIClientError as exc:
+            logger.error("Arboviroses health_check falhou: %s", exc)
+            return False
+
+    @staticmethod
+    def _extract_records(payload: Any) -> list[dict[str, Any]]:
+        """
+        Normaliza o envelope retornado pela API para uma lista de registros.
+
+        Algumas rotas retornam um dict com uma única chave apontando para a lista
+        de registros; outras podem retornar a lista diretamente.
+        """
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict)]
+
+        if isinstance(payload, dict):
+            for value in payload.values():
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)]
+
+        return []
+
+    def get_casos(
+        self,
+        doenca: str,
+        nu_ano: str | int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """
+        Consulta uma página da API de arboviroses para uma doença específica.
+        """
+        disease_key = doenca.strip().lower()
+        if disease_key not in self.ROUTES:
+            raise ValueError(f"Doença não suportada: {doenca}")
+
+        effective_limit = max(1, min(int(limit), 20))
+        effective_offset = max(0, int(offset))
+
+        params: dict[str, Any] = {
+            "limit": effective_limit,
+            "offset": effective_offset,
+        }
+        if nu_ano is not None:
+            params["nu_ano"] = str(nu_ano)
+
+        url = f"{self.base_url}{self.ROUTES[disease_key]}"
+        logger.info(
+            "ArbovirosesClient: doenca=%s | nu_ano=%s | limit=%s | offset=%s",
+            disease_key,
+            nu_ano if nu_ano is not None else "all",
+            effective_limit,
+            effective_offset,
+        )
+
+        payload = self._get(endpoint="", full_url=url, params=params)
+        return self._extract_records(payload)
+
+    def get_todos_casos(
+        self,
+        doenca: str,
+        nu_ano: str | int | None = None,
+        page_size: int = 20,
+    ) -> list[dict[str, Any]]:
+        """
+        Recupera todas as páginas disponíveis para a doença informada.
+        """
+        page_size = max(1, min(int(page_size), 20))
+        offset = 0
+        registros: list[dict[str, Any]] = []
+
+        while True:
+            page = self.get_casos(
+                doenca=doenca,
+                nu_ano=nu_ano,
+                limit=page_size,
+                offset=offset,
+            )
+            if not page:
+                break
+
+            registros.extend(page)
+            if len(page) < page_size:
+                break
+
+            offset += page_size
+
+        logger.info(
+            "ArbovirosesClient: doenca=%s | %d registro(s) recuperado(s)",
+            doenca,
+            len(registros),
+        )
+        return registros

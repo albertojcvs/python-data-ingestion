@@ -121,6 +121,10 @@ main.py
 | `bronze.saude_mortalidade_infantil` | SIDRA 2612 | 27 | Mortalidade infantil por estado |
 | `bronze.saude_esperanca_vida` | SIDRA 3175 | 27 | Esperança de vida ao nascer |
 | `bronze.saude_plano_saude` | SIDRA 3543 | 27 | Cobertura de serviços de saúde |
+| `bronze.arboviroses_zika` | Saúde Aberta | variável | Casos de zika com núcleo socioeconômico e epidemiológico |
+| `bronze.arboviroses_dengue` | Saúde Aberta | variável | Casos de dengue com núcleo socioeconômico e epidemiológico |
+| `bronze.arboviroses_chikungunya` | Saúde Aberta | variável | Casos de chikungunya com núcleo socioeconômico e epidemiológico |
+| `bronze.arboviroses_febre_amarela` | Saúde Aberta | variável | Casos de febre amarela com núcleo socioeconômico e epidemiológico |
 
 ---
 
@@ -145,6 +149,16 @@ IBGEIngestor(
     fetch_fn=lambda c: c.get_estados(),  # método do IBGEClient
     source_url="https://url-para-auditoria",
 )
+```
+
+**Para arboviroses do Ministério da Saúde:**
+```python
+from ingestors.arboviroses import ArbovirosesIngestor
+
+ArbovirosesIngestor("zika")
+ArbovirosesIngestor("dengue")
+ArbovirosesIngestor("chikungunya")
+ArbovirosesIngestor("febre_amarela", allow_empty_result=True)
 ```
 
 Para descobrir códigos SIDRA: https://sidra.ibge.gov.br
