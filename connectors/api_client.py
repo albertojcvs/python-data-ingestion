@@ -6,7 +6,8 @@ Clientes HTTP para as APIs públicas do IBGE e SIDRA.
 Hierarquia de classes:
     BaseAPIClient          — Session, retry, timeout, logging, exceções
     ├── IBGEClient         — /localidades, /agregados
-    └── SIDRAClient        — /values (tabelas SIDRA parametrizadas)
+    ├── SIDRAClient        — /values (tabelas SIDRA parametrizadas)
+    └── ArbovirosesClient  — ZIPs anuais de arboviroses (SINAN) no S3 do Min. Saúde
 
 Exceções próprias:
     APIClientError         — base de todas as exceções deste módulo
@@ -17,16 +18,22 @@ Exceções próprias:
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import time
+import zipfile
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Iterator
 
+import ijson
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from config.config import (
+    ARBOVIROSES_REQUEST_TIMEOUT,
+    ARBOVIROSES_S3_BASE_URL,
     IBGE_BASE_URL,
     REQUEST_BACKOFF_FACTOR,
     REQUEST_MAX_RETRIES,
@@ -41,6 +48,7 @@ __all__ = [
     "APIHTTPError",
     "APITimeoutError",
     "APIConnectionError",
+    "ArbovirosesClient",
     "IBGEClient",
     "SIDRAClient",
 ]
@@ -197,8 +205,10 @@ class BaseAPIClient(ABC):
 
         except requests.exceptions.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else 0
-            logger.error("HTTP %d ao acessar %s", status, url)
-            raise APIHTTPError(status_code=status, url=url) from exc
+            body = exc.response.text[:300] if exc.response is not None else ""
+            logger.error("HTTP %d ao acessar %s | %s", status, url, body)
+            message = f"HTTP {status} ao acessar {url}" + (f" | {body}" if body else "")
+            raise APIHTTPError(status_code=status, url=url, message=message) from exc
 
         except requests.exceptions.Timeout as exc:
             logger.error("Timeout (>%ds) ao acessar %s", REQUEST_TIMEOUT, url)
@@ -211,6 +221,61 @@ class BaseAPIClient(ABC):
         except requests.exceptions.RequestException as exc:
             logger.error("Erro inesperado na requisição para %s: %s", url, exc)
             raise APIClientError(f"Erro inesperado: {url}") from exc
+
+    def _get_bytes(self, full_url: str, timeout: int = REQUEST_TIMEOUT) -> bytes:
+        """
+        Executa um GET e retorna o corpo bruto (bytes), sem decodificar como JSON.
+
+        Usado para baixar arquivos binários (ex: ZIPs). Mesma tradução de exceções
+        de _get(), apenas sem a etapa de response.json().
+
+        Args:
+            full_url : URL completa a baixar.
+            timeout  : timeout em segundos (arquivos grandes podem precisar de mais
+                       tempo que REQUEST_TIMEOUT, dimensionado para JSON pequeno).
+
+        Returns:
+            bytes: conteúdo bruto da resposta.
+
+        Raises:
+            APIHTTPError       : status HTTP de erro.
+            APITimeoutError    : timeout atingido.
+            APIConnectionError : falha de rede.
+            APIClientError     : demais erros inesperados.
+        """
+        start = time.monotonic()
+        logger.debug("→ GET (bytes) %s", full_url)
+
+        try:
+            response = self._session.get(full_url, timeout=timeout)
+
+            elapsed = time.monotonic() - start
+            logger.debug(
+                "← %d %s | %.2fs | %s",
+                response.status_code, response.reason, elapsed, full_url,
+            )
+
+            response.raise_for_status()
+            return response.content
+
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            body = exc.response.text[:300] if exc.response is not None else ""
+            logger.error("HTTP %d ao acessar %s | %s", status, full_url, body)
+            message = f"HTTP {status} ao acessar {full_url}" + (f" | {body}" if body else "")
+            raise APIHTTPError(status_code=status, url=full_url, message=message) from exc
+
+        except requests.exceptions.Timeout as exc:
+            logger.error("Timeout (>%ds) ao acessar %s", timeout, full_url)
+            raise APITimeoutError(f"Timeout após {timeout}s: {full_url}") from exc
+
+        except requests.exceptions.ConnectionError as exc:
+            logger.error("Falha de conexão ao acessar %s: %s", full_url, exc)
+            raise APIConnectionError(f"Falha de conexão: {full_url}") from exc
+
+        except requests.exceptions.RequestException as exc:
+            logger.error("Erro inesperado na requisição para %s: %s", full_url, exc)
+            raise APIClientError(f"Erro inesperado: {full_url}") from exc
 
     # -- Context Manager -----------------------------------------------------
 
@@ -465,6 +530,20 @@ class SIDRAClient(BaseAPIClient):
         logger.debug("SIDRA URL construída: %s", url)
         return url
 
+    # -- Paginação por UF (limite de 50.000 valores por requisição) ---------
+
+    # Códigos das 27 UFs — usados para paginar consultas em nível n6 (município)
+    # que excedem o limite de 50.000 valores por requisição do SIDRA (ver
+    # get_tabela(): tabelas com muitas categorias de classificação, consultadas
+    # para todos os ~5.570 municípios de uma vez, estouram esse limite).
+    UF_CODES: tuple[str, ...] = (
+        "11", "12", "13", "14", "15", "16", "17", "21", "22", "23", "24", "25",
+        "26", "27", "28", "29", "31", "32", "33", "35", "41", "42", "43", "50",
+        "51", "52", "53",
+    )
+
+    _LIMIT_ERROR_MARKER = "excedeu o limite"
+
     # -- Consulta principal --------------------------------------------------
 
     def get_tabela(
@@ -493,7 +572,9 @@ class SIDRAClient(BaseAPIClient):
                         geralmente é o cabeçalho das colunas.
 
         Raises:
-            APIHTTPError       : resposta com status de erro.
+            APIHTTPError       : resposta com status de erro (exceto o limite de
+                                 50.000 valores em nível n6/all, que é tratado
+                                 automaticamente paginando por UF).
             APITimeoutError    : timeout excedido.
             APIConnectionError : falha de rede.
 
@@ -504,6 +585,34 @@ class SIDRAClient(BaseAPIClient):
             # PIB municipal para todos os municípios do último período
             client.get_tabela("5938", nivel="n6", variavel="37", periodo="last")
         """
+        try:
+            return self._get_tabela_once(tabela, nivel, localidade, variavel, periodo, classificacao)
+        except APIHTTPError as exc:
+            # SIDRA limita requisições a 50.000 valores. Tabelas com muitas
+            # categorias de classificação, no nível município (n6) para todo o
+            # Brasil (localidade="all"), podem ultrapassar esse limite — nesse
+            # caso específico, refaz a consulta paginando por UF (27
+            # requisições menores) em vez de propagar o erro.
+            if nivel == "n6" and localidade == "all" and exc.status_code == 400 \
+                    and self._LIMIT_ERROR_MARKER in str(exc):
+                logger.warning(
+                    "SIDRAClient: tabela=%s excedeu o limite de valores do SIDRA em "
+                    "nível nacional — paginando por UF (%d requisições)...",
+                    tabela, len(self.UF_CODES),
+                )
+                return self._get_tabela_por_uf(tabela, variavel, periodo, classificacao)
+            raise
+
+    def _get_tabela_once(
+        self,
+        tabela: str,
+        nivel: str,
+        localidade: str,
+        variavel: str,
+        periodo: str,
+        classificacao: str | None,
+    ) -> list[dict[str, Any]]:
+        """Executa uma única requisição ao SIDRA (sem paginação)."""
         url = self._build_sidra_url(
             tabela=tabela,
             nivel=nivel,
@@ -527,3 +636,201 @@ class SIDRAClient(BaseAPIClient):
         )
 
         return data
+
+    def _get_tabela_por_uf(
+        self,
+        tabela: str,
+        variavel: str,
+        periodo: str,
+        classificacao: str | None,
+    ) -> list[dict[str, Any]]:
+        """
+        Consulta uma tabela em nível município (n6), uma UF por vez, usando a
+        sintaxe SIDRA `in n3 {codigo}` para restringir a consulta aos
+        municípios daquela UF. Concatena os resultados, mantendo apenas o
+        cabeçalho (primeiro item) da primeira UF consultada.
+        """
+        combined: list[dict[str, Any]] = []
+        for uf in self.UF_CODES:
+            data = self._get_tabela_once(
+                tabela=tabela,
+                nivel="n6",
+                localidade=f"in n3 {uf}",
+                variavel=variavel,
+                periodo=periodo,
+                classificacao=classificacao,
+            )
+            if not data:
+                continue
+            if not combined:
+                combined.append(data[0])  # cabeçalho
+            combined.extend(data[1:])
+
+        registros = len(combined) - 1 if len(combined) > 1 else 0
+        logger.info(
+            "SIDRAClient: tabela=%s (paginado por UF) retornou %d registro(s) no total.",
+            tabela, registros,
+        )
+        return combined
+
+
+# ---------------------------------------------------------------------------
+# Arboviroses Client
+# ---------------------------------------------------------------------------
+
+class ArbovirosesClient(BaseAPIClient):
+    """
+    Cliente para os arquivos ZIP/JSON de arboviroses (SINAN) publicados pelo
+    Ministério da Saúde no bucket S3 público `ckan.saude.gov.br`.
+
+    Dengue, chikungunya e zika são distribuídos como um ZIP por ano, no padrão
+    `{PREFIXO}BR{AA}.json.zip`, cada um contendo um único arquivo JSON com os
+    registros brutos do SINAN.
+
+    URL: /SINAN/{pasta}/json/{prefixo}{AA}.json.zip
+    """
+
+    SINAN_DISEASES: dict[str, tuple[str, str]] = {
+        # doenca: (pasta no S3, prefixo do arquivo)
+        "dengue": ("Dengue", "DENGBR"),
+        "chikungunya": ("Chikungunya", "CHIKBR"),
+        "zika": ("Zikavirus", "ZIKABR"),
+    }
+
+    YEARS: range = range(2016, 2027)  # 2016..2026 inclusive
+
+    def __init__(self) -> None:
+        super().__init__(ARBOVIROSES_S3_BASE_URL)
+
+    # -- Health Check --------------------------------------------------------
+
+    def health_check(self) -> bool:
+        """
+        Verifica disponibilidade do bucket S3 com um HEAD no ZIP de dengue de
+        2016 — o ano mais antigo, publicado e estável entre as três doenças.
+        """
+        url = self.build_url("dengue", self.YEARS.start)
+        try:
+            response = self._session.get(url, timeout=REQUEST_TIMEOUT, stream=True)
+            response.close()
+            ok = response.status_code == 200
+            logger.info("Arboviroses (S3) health_check → %s", "OK" if ok else "FALHA")
+            return ok
+        except requests.exceptions.RequestException as exc:
+            logger.error("Arboviroses (S3) health_check falhou: %s", exc)
+            return False
+
+    # -- Construção de URL ---------------------------------------------------
+
+    @classmethod
+    def build_url(cls, doenca: str, ano: int) -> str:
+        """
+        Monta a URL do ZIP de uma doença/ano.
+
+        Args:
+            doenca: chave da doença ("dengue", "chikungunya" ou "zika").
+            ano   : ano da base (ex: 2020).
+
+        Returns:
+            str: URL completa do ZIP no S3.
+
+        Raises:
+            KeyError: doença não suportada.
+        """
+        folder, prefix = cls.SINAN_DISEASES[doenca]
+        return f"{ARBOVIROSES_S3_BASE_URL}/SINAN/{folder}/json/{prefix}{ano % 100:02d}.json.zip"
+
+    # -- Consulta principal ---------------------------------------------------
+
+    def get_casos(self, doenca: str, ano: int) -> list[dict[str, Any]]:
+        """
+        Baixa o ZIP de uma doença/ano, extrai o único membro e retorna os
+        registros JSON brutos.
+
+        Args:
+            doenca: chave da doença ("dengue", "chikungunya" ou "zika").
+            ano   : ano da base (ex: 2020).
+
+        Returns:
+            list[dict]: registros brutos do SINAN, sem qualquer transformação.
+
+        Raises:
+            APIHTTPError       : ZIP inexistente ou inacessível (ex: ano ainda
+                                 não publicado — 403/404).
+            APITimeoutError    : timeout atingido.
+            APIConnectionError : falha de rede.
+            zipfile.BadZipFile : ZIP corrompido.
+        """
+        url = self.build_url(doenca, ano)
+        logger.info("ArbovirosesClient: baixando %s...", url)
+
+        raw_bytes = self._get_bytes(url, timeout=ARBOVIROSES_REQUEST_TIMEOUT)
+
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            member = zf.namelist()[0]
+            with zf.open(member) as fh:
+                data: list[dict[str, Any]] = json.load(fh)
+
+        logger.info(
+            "ArbovirosesClient: %s/%d retornou %d registro(s).", doenca, ano, len(data)
+        )
+        return data
+
+    def iter_casos(
+        self, doenca: str, ano: int, batch_size: int = 50_000,
+    ) -> Iterator[list[dict[str, Any]]]:
+        """
+        Como get_casos(), mas em lotes — usado por ArbovirosesIngestor para os
+        anos de maior volume (dengue 2016/2019/2024 chegam a milhões de casos;
+        get_casos() materializaria a lista inteira + um DataFrame único na
+        memória, o que já foi medido em ~6-7GB de RSS só para dengue/2020,
+        bem menor que esses anos).
+
+        O ZIP em si ainda é baixado inteiro (`_get_bytes`) — não há forma
+        simples de fazer streaming de HTTP + ZIP + JSON juntos, e o ganho não
+        compensaria a complexidade: o ZIP comprimido é uma fração do JSON
+        inflado, então baixá-lo inteiro não é o gargalo de memória. O gargalo
+        é decodificar o array JSON inteiro numa lista Python de uma vez
+        (`json.load`) — é isso que `ijson.items()` evita, iterando os
+        registros um a um a partir do arquivo dentro do ZIP sem nunca montar
+        a lista completa.
+
+        Args:
+            doenca     : chave da doença ("dengue", "chikungunya" ou "zika").
+            ano        : ano da base (ex: 2020).
+            batch_size : número de registros por lote cedido (yield). O
+                         último lote pode ser menor.
+
+        Yields:
+            list[dict]: um lote de registros brutos do SINAN por vez.
+
+        Raises:
+            APIHTTPError       : ZIP inexistente ou inacessível.
+            APITimeoutError    : timeout atingido.
+            APIConnectionError : falha de rede.
+            zipfile.BadZipFile : ZIP corrompido.
+        """
+        url = self.build_url(doenca, ano)
+        logger.info("ArbovirosesClient: baixando %s (modo streaming)...", url)
+
+        raw_bytes = self._get_bytes(url, timeout=ARBOVIROSES_REQUEST_TIMEOUT)
+
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            member = zf.namelist()[0]
+            with zf.open(member) as fh:
+                batch: list[dict[str, Any]] = []
+                total = 0
+                for record in ijson.items(fh, "item"):
+                    batch.append(record)
+                    if len(batch) >= batch_size:
+                        total += len(batch)
+                        yield batch
+                        batch = []
+                if batch:
+                    total += len(batch)
+                    yield batch
+
+        logger.info(
+            "ArbovirosesClient: %s/%d retornou %d registro(s) (streaming).",
+            doenca, ano, total,
+        )

@@ -15,23 +15,43 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 IBGE_BASE_URL: str = os.getenv("IBGE_BASE_URL", "https://servicodados.ibge.gov.br/api/v1")
 SIDRA_BASE_URL: str = os.getenv("SIDRA_BASE_URL", "https://apisidra.ibge.gov.br")
+ARBOVIROSES_S3_BASE_URL: str = os.getenv(
+    "ARBOVIROSES_S3_BASE_URL", "https://s3.sa-east-1.amazonaws.com/ckan.saude.gov.br"
+)
 
 REQUEST_TIMEOUT: int = int(os.getenv("REQUEST_TIMEOUT", "30"))
 REQUEST_MAX_RETRIES: int = int(os.getenv("REQUEST_MAX_RETRIES", "3"))
 REQUEST_BACKOFF_FACTOR: float = float(os.getenv("REQUEST_BACKOFF_FACTOR", "0.5"))
 
+# Timeout maior para os ZIPs de arboviroses (SINAN), que podem ter centenas de MB —
+# o REQUEST_TIMEOUT padrão (30s) é dimensionado para as respostas JSON pequenas do
+# IBGE/SIDRA e causaria timeouts espúrios aqui.
+ARBOVIROSES_REQUEST_TIMEOUT: int = int(os.getenv("ARBOVIROSES_REQUEST_TIMEOUT", "300"))
+
 # ---------------------------------------------------------------------------
-# SQL Server
+# PostgreSQL
 # ---------------------------------------------------------------------------
 DB_SERVER: str = os.getenv("DB_SERVER", "localhost")
+DB_PORT: str = os.getenv("DB_PORT", "5432")
 DB_NAME: str = os.getenv("DB_NAME", "faculdade_db")
 DB_SCHEMA: str = os.getenv("DB_SCHEMA", "bronze")
-DB_DRIVER: str = os.getenv("DB_DRIVER", "ODBC Driver 17 for SQL Server")
 
-# Autenticação Windows (Trusted Connection) ou SQL Server
-DB_TRUSTED_CONNECTION: bool = os.getenv("DB_TRUSTED_CONNECTION", "true").lower() == "true"
-DB_USER: str = os.getenv("DB_USER", "")
-DB_PASSWORD: str = os.getenv("DB_PASSWORD", "")
+# Schema prata (silver) — camada com colunas normalizadas (snake_case) e metadados de
+# auditoria, alimentada pelos ingestores IBGE/SIDRA a partir da mesma extração usada
+# para a camada bronze (ver BaseIngestor.dual_layer em pipeline/etl.py).
+DB_SCHEMA_SILVER: str = os.getenv("DB_SCHEMA_SILVER", "prata")
+
+# Schema ouro (gold) — tabela única consolidada por município, construída a partir das
+# tabelas prata (ver pipeline/transform.py).
+DB_SCHEMA_GOLD: str = os.getenv("DB_SCHEMA_GOLD", "ouro")
+
+DB_USER: str = os.getenv("DB_USER", "postgres")
+DB_PASSWORD: str = os.getenv("DB_PASSWORD", "postgres")
+
+# Banco usado apenas para conectar e emitir CREATE DATABASE (Postgres não permite
+# criar/dropar o banco em uso na própria conexão — precisa de um banco "admin"
+# que sempre existe, tipicamente o banco padrão "postgres").
+DB_ADMIN_DATABASE: str = os.getenv("DB_ADMIN_DATABASE", "postgres")
 
 # ---------------------------------------------------------------------------
 # Logging

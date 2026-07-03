@@ -27,9 +27,6 @@ onde `tabela` corresponde ao código numérico da pesquisa, `nivel` define a gra
 | `bronze.bronze_analfabetismo` | SIDRA | 1378 | Taxa de analfabetismo — Censo 2010 |
 | `bronze.bronze_densidade` | SIDRA | 1301 | Área territorial e densidade demográfica |
 | `bronze.bronze_saneamento` | SIDRA | 1393 | Domicílios por tipo de esgotamento sanitário |
-| `bronze.saude_mortalidade_infantil` | SIDRA | 2612 | Taxa de mortalidade infantil por UF |
-| `bronze.saude_esperanca_vida` | SIDRA | 3175 | Esperança de vida ao nascer |
-| `bronze.saude_plano_saude` | SIDRA | 3543 | Cobertura de serviços de saúde |
 
 Todas as APIs são de acesso público, sem necessidade de autenticação, e retornam dados no formato JSON. A ausência de custos de licenciamento e a estabilidade dos *endpoints* tornam essas fontes adequadas para o contexto de um projeto acadêmico reproduzível.
 
@@ -68,7 +65,7 @@ Não são aplicadas transformações semânticas sobre os dados brutos, preserva
 
 A carga é realizada por meio da biblioteca `SQLAlchemy` [Bayer 2012] em conjunto com o driver `pyodbc`, que estabelece a conexão com uma instância do Microsoft SQL Server. O motor de banco de dados é instanciado como *singleton* via `functools.lru_cache`, evitando a criação redundante de conexões ao longo da execução. O método `DataFrame.to_sql()` é utilizado com a estratégia `if_exists="append"`, permitindo que o esquema da tabela seja inferido dinamicamente a partir do `DataFrame` e que execuções subsequentes acumulem registros sem sobrescrever os dados existentes. O parâmetro `fast_executemany=True` é habilitado para otimizar a inserção em lote.
 
-Antes da carga, o pipeline verifica a existência do banco de dados `faculdade_db` e do esquema `bronze`, criando-os automaticamente caso não existam. Adicionalmente, cada execução exporta uma cópia dos dados em formato CSV no diretório `data/csv/`, fornecendo uma camada de *backup* local independente do banco de dados.
+Antes da carga, o pipeline verifica a existência do banco de dados `faculdade_db` e do esquema `bronze`, criando-os automaticamente caso não existam. As camadas bronze e prata não exportam cópia em CSV — a persistência é feita exclusivamente no banco de dados.
 
 ### Diagrama do Pipeline
 
@@ -83,11 +80,9 @@ flowchart TD
 
     E --> F1[IBGEIngestor\nestados / municipios]
     E --> F2[SIDRAIngestor\npopulacao, pib, analfabetismo\ndensidade, saneamento]
-    E --> F3[SIDRAIngestor\nmortalidade_infantil\nesperanca_vida, plano_saude]
 
     F1 --> G[extract\nGET IBGE REST API]
     F2 --> H[extract\nGET SIDRA API]
-    F3 --> H
 
     G --> I[pd.json_normalize\nJSON → DataFrame]
     H --> I
@@ -95,10 +90,8 @@ flowchart TD
     I --> J[_add_audit_columns\ndt_ingestao, origem_api\nstatus_carga]
 
     J --> K[_load\nDataFrame.to_sql\nif_exists=append]
-    J --> L[Exportar CSV\ndata/csv/]
 
     K --> M[(SQL Server\nschema bronze)]
-    L --> N[/data/csv/*.csv/]
 
     M --> O([Fim: IngestorResult\nOK / ERRO])
     N --> O
