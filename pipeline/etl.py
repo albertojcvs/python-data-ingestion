@@ -14,7 +14,7 @@ Fluxo por ingestor:
     extract()            → JSON da API → DataFrame bruto
     normalize_columns()  → nomes de colunas padronizados
     _add_audit_columns() → metadados de rastreabilidade
-    _load()              → persiste no SQL Server via DatabaseManager
+    _load()              → persiste no PostgreSQL via DatabaseManager
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from config.config import (
 )
 from config.database import DatabaseManager, get_engine
 from connectors.api_client import ArbovirosesClient, IBGEClient, SIDRAClient
+from pipeline.arboviroses_columns import relevant_columns
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ class IngestorResult:
         name         : nome da classe do ingestor (ex: "IBGEIngestor").
         table        : nome da tabela bronze de destino.
         success      : True se o pipeline foi concluído sem erros.
-        rows_loaded  : número de linhas persistidas no SQL Server.
+        rows_loaded  : número de linhas persistidas no PostgreSQL.
         csv_path     : caminho do arquivo CSV exportado ("" se não exportado —
                        bronze/prata não exportam mais CSV; usado apenas pelas
                        tabelas ouro, ver pipeline/transform.py).
@@ -316,6 +317,8 @@ class BaseIngestor(ABC):
                                        (colunas originais da API + auditoria) em
                                        DB_SCHEMA (bronze), antes de normalizar
             3. normalize_columns()  → padroniza nomes de colunas
+            3.5 _select_columns()   → projeta para as colunas consumidas por
+                                       prata/ouro (bronze enxuto); default no-op
             4. _add_audit_columns() → adiciona metadados de rastreabilidade
             5. _load()              → persiste no PostgreSQL — em DB_SCHEMA_SILVER
                                        (prata) se dual_layer=True, senão DB_SCHEMA
@@ -355,6 +358,9 @@ class BaseIngestor(ABC):
             # Etapa 3 — Normalização de colunas
             df = normalize_columns(raw_df)
 
+            # Etapa 3.5 — Projeção para as colunas consumidas por prata/ouro
+            df = self._select_columns(df)
+
             # Etapa 4 — Colunas de auditoria
             df = self._add_audit_columns(df)
 
@@ -388,6 +394,19 @@ class BaseIngestor(ABC):
             )
 
     # -- Métodos internos (sobrescrevíveis) -----------------------------------
+
+    def _select_columns(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Hook de projeção de colunas antes da persistência. O padrão não filtra
+        nada (retorna o DataFrame inteiro). Subclasses sobrescrevem para manter
+        apenas as colunas que a prata/ouro consome — bronze enxuto (só o que é
+        usado a jusante), em vez do payload completo da API.
+
+        Chamado por run() entre normalize_columns() e _add_audit_columns(), então
+        as três colunas de auditoria entram de qualquer forma (não precisam constar
+        da keep-list da subclasse).
+        """
+        return df
 
     def _add_audit_columns(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -472,12 +491,6 @@ class IBGEIngestor(BaseIngestor):
     Exemplo de uso:
         from connectors.api_client import IBGEClient
 
-        estados = IBGEIngestor(
-            table="estados",
-            fetch_fn=lambda c: c.get_estados(),
-            source_url="https://servicodados.ibge.gov.br/api/v1/localidades/estados",
-        )
-
         municipios_sp = IBGEIngestor(
             table="municipios_sp",
             fetch_fn=lambda c: c.get_municipios_por_uf(35),
@@ -546,6 +559,12 @@ class SIDRAIngestor(BaseIngestor):
                         Censo 2022 cuja camada prata é construída depois, por
                         consolidação de várias tabelas bronze (ver
                         pipeline/transform.py) em vez de 1:1 por ingestor.
+        keep_columns  : se definido, o bronze guarda apenas estas colunas
+                        (normalizadas) + as de auditoria — o subconjunto que a
+                        prata/ouro consome, em vez de toda a resposta SIDRA. None
+                        (padrão) mantém todas as colunas (comportamento anterior).
+                        As tabelas do Censo 2022 passam a lista computada de cada
+                        _CensoTable em main.py (ver _censo_keep_columns).
         engine        : Engine SQLAlchemy opcional.
 
     Exemplos:
@@ -577,6 +596,7 @@ class SIDRAIngestor(BaseIngestor):
         periodo: str = "last",
         classificacao: str | None = None,
         dual_layer: bool | None = None,
+        keep_columns: list[str] | None = None,
         engine: Engine | None = None,
     ) -> None:
         super().__init__(engine)
@@ -587,12 +607,23 @@ class SIDRAIngestor(BaseIngestor):
         self._variavel = variavel
         self._periodo = periodo
         self._classificacao = classificacao
+        self._keep_columns = keep_columns
         if dual_layer is not None:
             self.dual_layer = dual_layer
 
     @property
     def table_name(self) -> str:
         return self._table
+
+    def _select_columns(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Mantém só as colunas de keep_columns que existem no DataFrame (bronze
+        enxuto). Se keep_columns for None, não filtra — retorna o DataFrame inteiro.
+        A checagem de existência tolera fontes onde alguma coluna esperada faltar
+        (ex: variação de schema entre tabelas SIDRA)."""
+        if self._keep_columns is None:
+            return df
+        keep = [c for c in self._keep_columns if c in df.columns]
+        return df[keep]
 
     def extract(self) -> pd.DataFrame:
         """
@@ -691,15 +722,19 @@ class ArbovirosesIngestor(BaseIngestor):
 
     def _clean_batch(self, records: list[dict[str, Any]]) -> pd.DataFrame:
         """Converte um lote de registros brutos em DataFrame pronto para persistir:
-        remove _EXCLUDED_COLUMNS (quando presentes), normaliza nomes de coluna
-        e adiciona as colunas de auditoria — mesmas etapas 3-4 de BaseIngestor.run(),
-        aplicadas por lote em vez de sobre o ano inteiro de uma vez."""
+        normaliza os nomes de coluna, projeta para a keep-list SINAN relevante
+        (bronze enxuto — só o que a prata/ouro consome, ver
+        pipeline/arboviroses_columns.relevant_columns) e adiciona as colunas de
+        auditoria — etapas 3, 3.5 e 4 de BaseIngestor.run(), aplicadas por lote em
+        vez de sobre o ano inteiro de uma vez.
+
+        A projeção positiva torna o antigo drop de _EXCLUDED_COLUMNS desnecessário
+        (esses campos simplesmente não constam da keep-list); _EXCLUDED_COLUMNS
+        permanece definido só para o extract() avulso."""
         df = json_to_dataframe(records, sidra_format=False)
-        present = [c for c in self._EXCLUDED_COLUMNS if c in df.columns]
-        if present:
-            df = df.drop(columns=present)
         df = normalize_columns(df)
-        return self._add_audit_columns(df)
+        keep = relevant_columns(df.columns, self._doenca)
+        return self._add_audit_columns(df[keep])
 
     def run(self) -> "IngestorResult":
         """
@@ -814,7 +849,6 @@ class Orchestrator:
 
     Exemplo:
         orchestrator = Orchestrator([
-            IBGEIngestor("estados",   lambda c: c.get_estados()),
             IBGEIngestor("municipios", lambda c: c.get_todos_municipios()),
             SIDRAIngestor("populacao", tabela="1612", nivel="n3"),
         ])

@@ -1,8 +1,6 @@
 """
 main.py
 -------
-Ponto de entrada do pipeline Bronze Zone.
-
 Fluxo:
     1. Configurar logging
     2. Pre-flight: criar banco, verificar conexão, garantir schemas Bronze/Prata/Ouro
@@ -61,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 
 # ===========================================================================
-# Censo Demográfico 2022 (SIDRA) — Mapeamento_Variaveis_Dados_Agregados.md
+# Censo Demográfico 2022 (SIDRA) — mapeamento de variáveis por bloco temático
 # ===========================================================================
 #
 # Cada linha abaixo descreve uma tabela SIDRA usada tanto para registrar o
@@ -230,6 +228,25 @@ CENSO_LEGACY_SOURCES: list[CensoSource] = [
     CensoSource("bronze_pib", "PIB a precos correntes", schema=DB_SCHEMA_SILVER),
 ]
 
+# Colunas fixas que toda tabela bronze do Censo mantém para a consolidação prata
+# (ver pipeline/transform.py::_reduce_source): chaves de município, a medida e o
+# código da variável (usado no filtro prata_variavel_codigo).
+_CENSO_BRONZE_FIXED_COLUMNS: tuple[str, ...] = (
+    "municipio_codigo", "municipio", "valor", "variavel_codigo",
+)
+
+
+def _censo_keep_columns(t: _CensoTable) -> list[str]:
+    """Colunas (normalizadas) que a prata/ouro consome de uma tabela bronze do
+    Censo — passadas a keep_columns do SIDRAIngestor para enxugar o bronze na
+    ingestão (só o necessário; auditoria entra depois, em run()). São as fixas
+    mais a(s) coluna(s)-rótulo de classificação que o pivot/razão da prata usa."""
+    cols = list(_CENSO_BRONZE_FIXED_COLUMNS)
+    cols += list(t.classificacao_cols)
+    if t.derive_ratio is not None:
+        cols.append(t.derive_ratio.category_col)
+    return cols
+
 
 def build_ingestors() -> list:
     """
@@ -249,58 +266,19 @@ def build_ingestors() -> list:
                 tabela="codigo_tabela_sidra",
                 nivel="n3",  # n1=Brasil, n2=Região, n3=Estado, n6=Município
             )
-
-    Endpoints disponíveis no IBGEClient:
-        get_estados()              → 27 UFs com sigla, nome e região
-        get_todos_municipios()     → ~5.570 municípios do Brasil
-        get_municipios_por_uf(id)  → municípios de uma UF específica
-        get_agregados()            → catálogo de pesquisas do IBGE
-        get_periodos_agregado(id)  → períodos de um agregado
-
-    Exemplos adicionais (descomente para ativar):
-        IBGEIngestor(
-            table="municipios_sp",
-            fetch_fn=lambda c: c.get_municipios_por_uf(35),
-            source_url=".../localidades/estados/35/municipios",
-        ),
-        SIDRAIngestor(table="pib_municipios",  tabela="5938", nivel="n6"),
-        SIDRAIngestor(table="populacao_total", tabela="1612", nivel="n1"),
     """
     return [
-        # # ------------------------------------------------------------------
-        # # Localidades — API REST IBGE
-        # # ------------------------------------------------------------------
-        # IBGEIngestor(
-        #     table="estados",
-        #     fetch_fn=lambda c: c.get_estados(),
-        #     source_url=(
-        #         "https://servicodados.ibge.gov.br"
-        #         "/api/v1/localidades/estados"
-        #     ),
-        # ),
-        # IBGEIngestor(
-        #     table="municipios",
-        #     fetch_fn=lambda c: c.get_todos_municipios(),
-        #     source_url=(
-        #         "https://servicodados.ibge.gov.br"
-        #         "/api/v1/localidades/municipios"
-        #     ),
-        # ),
         # ------------------------------------------------------------------
-        # Censo Demográfico 2022 — SIDRA (Mapeamento_Variaveis_Dados_Agregados.md)
-        # 28 tabelas, uma por fonte, dual_layer=False (bronze bruto e completo —
-        # todas as variáveis via variavel="allxp" e a classificação que expõe a
-        # quebra real do indicador; ver docstring de CENSO_BLOCKS acima). A
-        # camada prata destas tabelas não é gravada aqui: é consolidada depois,
-        # em 3 tabelas por bloco, por _consolidate_censo_2022() (chamada em
-        # main(), após o Orchestrator) usando pipeline/transform.py.
-        #
-        # Populacao_por_municipio (1612), bronze_analfabetismo (1378),
-        # bronze_densidade (1301) e bronze_saneamento (1393) — a geração
-        # anterior (2010/PNAD) destas tabelas — foram substituídas pelos
-        # equivalentes 2022 abaixo (censo_populacao_residente,
-        # censo_taxa_analfabetismo, censo_densidade_populacional,
-        # censo_esgotamento_domicilios).
+        # Localidades — API REST IBGE
+        # ------------------------------------------------------------------
+        IBGEIngestor(
+            table="municipios",
+            fetch_fn=lambda c: c.get_todos_municipios(),
+            source_url=(
+                "https://servicodados.ibge.gov.br"
+                "/api/v1/localidades/municipios"
+            ),
+        ),
         # ------------------------------------------------------------------
         *[
             SIDRAIngestor(
@@ -310,6 +288,7 @@ def build_ingestors() -> list:
                 variavel="allxp",
                 classificacao=t.classificacao,
                 dual_layer=False,
+                keep_columns=_censo_keep_columns(t),
             )
             for tables in CENSO_BLOCKS.values()
             for t in tables
@@ -321,25 +300,24 @@ def build_ingestors() -> list:
         # Fonte: IBGE — Contas Regionais do Brasil
         # Sem equivalente no Censo 2022 — mantida a geração anterior.
         # ------------------------------------------------------------------
-        # SIDRAIngestor(
-        #     table="bronze_pib",
-        #     tabela="5938",
-        #     nivel="n6",
-        #     variavel="37",   # Variável 37 = PIB a preços correntes (R$ mil)
-        # ),
+        SIDRAIngestor(
+            table="bronze_pib",
+            tabela="5938",
+            nivel="n6",
+            variavel="37",   # Variável 37 = PIB a preços correntes (R$ mil)
+        ),
 
         # ------------------------------------------------------------------
         # Arboviroses — Ministério da Saúde (SINAN), S3, 2016-2026
         # Uma instância por (doença, ano); anos em ordem decrescente para que
         # o primeiro ano executado (o mais recente, com o conjunto de campos
         # tipicamente mais completo) defina as colunas da tabela via CREATE
-        # automático — reduz o risco de falhas de "coluna inexistente" em
-        # anos anteriores que tenham menos campos.
+        # automático
         # ------------------------------------------------------------------
         *[
             ArbovirosesIngestor(doenca=doenca, ano=ano)
             for doenca in ArbovirosesClient.SINAN_DISEASES
-            for ano in sorted(ArbovirosesClient.SINAN_YEARS, reverse=True)
+            for ano in sorted(ArbovirosesClient.YEARS, reverse=True)
         ],
     ]
 
@@ -408,8 +386,8 @@ def _run_preflight() -> bool:
 
 def _build_prata_censo(engine) -> list[IngestorResult]:
     """
-    Constrói as 3 tabelas prata do Censo 2022 (uma por bloco de
-    Mapeamento_Variaveis_Dados_Agregados.md) a partir das tabelas bronze —
+    Constrói as 3 tabelas prata do Censo 2022 (uma por bloco temático do
+    mapeamento de variáveis) a partir das tabelas bronze —
     pressupõe que elas já existem no banco (populadas por build_ingestors()
     + Orchestrator em alguma execução anterior, ou na mesma).
 
@@ -500,7 +478,7 @@ def _build_prata_arboviroses_all(engine) -> list[IngestorResult]:
     """
     results: list[IngestorResult] = []
 
-    for doenca in ['chikungunya', 'zika']:
+    for doenca in ArbovirosesClient.SINAN_DISEASES:
         start = time.monotonic()
         target = f"{DB_SCHEMA_SILVER}.arboviroses_{doenca}"
         try:
@@ -624,7 +602,7 @@ def _build_report(results: list[IngestorResult], pipeline_start: float) -> str:
 
     lines += [
         f"  Ingestores : {total_ingestors} total  |  {ok} OK  |  {falha} FALHA",
-        f"  Linhas     : {total_rows} inseridas no SQL Server",
+        f"  Linhas     : {total_rows} inseridas no PostgreSQL",
         f"  Tempo total: {total_elapsed:.2f}s",
         "=" * W_LINE,
         "",
@@ -806,9 +784,9 @@ def main() -> int:
         try:
             engine = get_engine()
             results += _build_prata_censo(engine)
-            # results += _build_gold_censo(engine)
+            results += _build_gold_censo(engine)
             results += _build_prata_arboviroses_all(engine)
-            # results += _build_gold_arboviroses(engine)
+            results += _build_gold_arboviroses(engine)
         finally:
             _stop_heartbeat(heartbeat_thread, heartbeat_stop)
 

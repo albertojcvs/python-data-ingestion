@@ -20,7 +20,6 @@ bronze_zone/
 ├── pipeline/
 │   ├── etl.py             # BaseIngestor (contrato ABC) + Orchestrator
 │   └── transform.py       # Consolidação bronze → prata (blocos) → ouro (Censo 2022)
-├── sql/                   # DDL das tabelas bronze (create_bronze_tables.sql)
 ├── logs/                  # Logs gerados em runtime
 ├── logger.py              # Configuração centralizada de logging
 ├── main.py                # Ponto de entrada do pipeline

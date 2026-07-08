@@ -5,7 +5,7 @@ Consolidação bronze → prata (blocos temáticos) → ouro (perfil municipal �
 
 Diferente de pipeline/etl.py (extração de fontes externas via API), este módulo lê
 dados já persistidos no PostgreSQL e os reorganiza — não há chamada de API aqui.
-Usado para as tabelas censitárias 2022 do Mapeamento_Variaveis_Dados_Agregados.md:
+Usado para as tabelas censitárias 2022 do Censo Demográfico (mapeamento de variáveis por bloco):
 
     bronze.<tabela SIDRA>   (28 tabelas, uma por fonte, dado bruto completo)
         → prata.censo_socioeconomico / censo_demografico_urbano / censo_infra_saneamento
@@ -36,6 +36,7 @@ from sqlalchemy.engine import Engine
 
 from config.config import DB_SCHEMA, DB_SCHEMA_GOLD, DB_SCHEMA_SILVER
 from config.database import DatabaseManager
+from pipeline.arboviroses_columns import ALARM_PREFIXES, relevant_columns
 from pipeline.etl import _safe_column_name, _slugify_column, normalize_columns
 
 logger = logging.getLogger(__name__)
@@ -90,7 +91,7 @@ class CensoSource:
 
     Attributes:
         table                : nome da tabela a ler (sem schema).
-        variable_label       : rótulo (do Mapeamento_Variaveis_Dados_Agregados.md) usado
+        variable_label       : rótulo (do mapeamento de variáveis do Censo 2022) usado
                                 como nome de coluna, ou prefixo de coluna quando há pivot.
         schema                : schema de `table`. DB_SCHEMA (bronze) para as fontes
                                 censitárias 2022; DB_SCHEMA_SILVER (prata) para as
@@ -228,8 +229,8 @@ def _derive_socioeconomico_rates(df: pd.DataFrame) -> pd.DataFrame:
     - censo_forca_trabalho_idade (SIDRA 6580, classificação 629) → taxa_desemprego
       (força de trabalho desocupada / força de trabalho), no lugar das 5 colunas
       brutas da hierarquia (Total/Força de trabalho/ocupada/desocupada/Fora da
-      força de trabalho) — preenche o item "Taxa de desemprego" do
-      Mapeamento_Variaveis_Dados_Agregados.md, hoje marcado como não pronto.
+      força de trabalho) — preenche o item "Taxa de desemprego" do mapeamento
+      de variáveis do Censo 2022, antes marcado como não pronto.
       censo_forca_trabalho_instrucao (SIDRA 9517) foi removida de main.py por
       pivotar a mesma classificação 629 sem usar sua própria dimensão de
       instrução — redundante com esta fonte.
@@ -420,25 +421,13 @@ def build_gold_perfil_municipal(
 # sorologia, sinais de alarme, hospitalização) — todo acesso a coluna abaixo
 # primeiro checa se ela existe na tabela de origem.
 
-# Colunas sempre presentes nas 3 doenças, mantidas em prata sem alteração de nome
-# (exceto id_mn_resi, ver abaixo).
-_ARBOVIROSES_CORE_COLUMNS: tuple[str, ...] = (
-    "nu_ano", "dt_notific", "sem_not", "dt_sin_pri",
-    "id_mn_resi",  # município de RESIDÊNCIA — convenção epidemiológica correta,
-                   # não id_municip (notificação); renomeado para municipio_codigo.
-    "sg_uf",
-    "cs_sexo", "ano_nasc", "cs_raca", "cs_gestant",
-    "classi_fin", "evolucao", "tpautocto",
-)
-# Presente em dengue/chikungunya; ausente em zika.
-_ARBOVIROSES_OPTIONAL_COLUMNS: tuple[str, ...] = ("hospitaliz",)
-# Prefixos dos campos de sinais de alarme/gravidade (dengue/chikungunya) — usados
-# só para derivar `caso_grave`; as colunas brutas não vão para prata.
-_ARBOVIROSES_ALARM_PREFIXES: tuple[str, ...] = ("alrm_", "grav_")
-_ARBOVIROSES_SEROTYPE_COLUMN = "sorotipo"  # só dengue
+# A keep-list de colunas SINAN relevantes (core/optional/alarme/sorotipo) vive em
+# pipeline/arboviroses_columns.py — mesma lista usada pelo ArbovirosesIngestor para
+# enxugar o bronze na ingestão, garantindo que o bronze contém exatamente o que o
+# SELECT de build_prata_arboviroses abaixo lê.
 
-# Códigos do Dicionário de Dados do SINAN — confirmados contra os registros de
-# exemplo em formatos.txt e validados ao vivo (SELECT DISTINCT ... GROUP BY)
+# Códigos do Dicionário de Dados do SINAN — confirmados contra registros de
+# exemplo da própria fonte e validados ao vivo (SELECT DISTINCT ... GROUP BY)
 # antes do primeiro uso em produção.
 _SEXO_LABELS = {"M": "Masculino", "F": "Feminino", "I": "Ignorado"}
 _AUTOCTONE_TRUE = {"1"}
@@ -453,12 +442,7 @@ _OBITO_TRUE = {"2"}  # "óbito pelo agravo notificado" — exclui "3" (outras ca
 #   5 = Descartado (ambas as doenças)   8 = Inconclusivo (ambas)
 #   10 = Dengue   11 = Dengue c/ sinais de alarme   12 = Dengue grave
 #   13 = Chikungunya
-# A primeira versão deste dicionário tinha "5" como confirmado por engano
-# (era na verdade o código de Descartado) — corrigido após validar contra o
-# PDF oficial e a distribuição real dos dados (ver verificação em
-# build_prata_arboviroses). Zika tem ficha própria com domínio distinto — "1"
-# inferido pela distribuição real (maior contagem em "2", consistente com
-# "2"=Descartado e "1"=confirmado, mesmo padrão de "8"=Inconclusivo).
+
 _CLASSI_FIN_CONFIRMADO: dict[str, set[str]] = {
     "dengue": {"10", "11", "12"},
     "chikungunya": {"13"},
@@ -499,28 +483,6 @@ def build_prata_arboviroses(engine: Engine, doenca: str, batch_size: int = 50_00
     """
     Constrói prata.arboviroses_{doenca} a partir de bronze.arboviroses_{doenca}.
 
-    Mantém a granularidade de caso (1 linha por notificação, igual ao bronze) mas
-    reduz para as colunas epidemiologicamente relevantes — um SELECT explícito,
-    não a tabela inteira, já que bronze pode ter dezenas/centenas de colunas — e
-    decodifica os desfechos (confirmação, óbito, hospitalização, autoctonia,
-    gravidade) via _decode_arboviroses_case().
-
-    bronze.arboviroses_dengue chega a ~20M linhas — carregar o resultado do SELECT
-    inteiro num único DataFrame (como uma versão anterior desta função fazia)
-    esgota a memória bem antes de qualquer gravação. Por isso a leitura é feita em
-    lotes de `batch_size`, mesma lógica de streaming que ArbovirosesIngestor.run()
-    já usa do lado do bronze (ver pipeline/etl.py) — só que aqui a fonte é a
-    própria tabela bronze, não um ZIP, então o streaming é via cursor server-side
-    do Postgres (`stream_results=True`): sem isso, o psycopg2 ainda buferiza o
-    resultado inteiro no cliente antes do `chunksize` do pandas entrar em ação, e
-    o OOM se repetiria mesmo com a leitura "em lotes". Cada lote é decodificado e
-    gravado via copy_dataframe() (append) antes do próximo ser lido, então o pico
-    de memória fica limitado a `batch_size`, não ao total de casos da doença.
-
-    O TRUNCATE acontece uma única vez, antes do primeiro lote — reproduz o mesmo
-    efeito de "replace" (recalculado do zero a cada execução) que replace_dataframe()
-    faria de uma vez só, mas aqui em cima de múltiplos COPY.
-
     Args:
         engine    : Engine SQLAlchemy.
         doenca    : chave da doença ("dengue", "chikungunya" ou "zika") — mesma
@@ -534,19 +496,12 @@ def build_prata_arboviroses(engine: Engine, doenca: str, batch_size: int = 50_00
     table = f"arboviroses_{doenca}"
     existing = set(_table_columns(engine, table, DB_SCHEMA))
 
-    core = [c for c in _ARBOVIROSES_CORE_COLUMNS if c in existing]
-    optional = [c for c in _ARBOVIROSES_OPTIONAL_COLUMNS if c in existing]
-    alarm_cols = sorted(c for c in existing if c.startswith(_ARBOVIROSES_ALARM_PREFIXES))
-    # sorotipo existe estruturalmente em dengue e chikungunya, mas só é
-    # preenchido para dengue — em chikungunya vem 100% em branco (confirmado
-    # ao vivo), então só é mantido para dengue.
-    serotype = (
-        [_ARBOVIROSES_SEROTYPE_COLUMN]
-        if doenca == "dengue" and _ARBOVIROSES_SEROTYPE_COLUMN in existing
-        else []
-    )
-
-    select_cols = core + optional + alarm_cols + serotype
+    # Keep-list compartilhada com o ArbovirosesIngestor (bronze enxuto) — ver
+    # pipeline/arboviroses_columns.py. alarm_cols é recomputado à parte porque
+    # _decode_arboviroses_case() precisa dele para derivar `caso_grave` e depois
+    # descartar as colunas brutas de alarme/gravidade da prata.
+    select_cols = relevant_columns(existing, doenca)
+    alarm_cols = sorted(c for c in existing if c.startswith(ALARM_PREFIXES))
     cols_sql = ", ".join(f'"{c}"' for c in select_cols)
     query = f'SELECT {cols_sql} FROM "{DB_SCHEMA}"."{table}"'
 

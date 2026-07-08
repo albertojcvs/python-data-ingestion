@@ -99,10 +99,6 @@ class BaseAPIClient(ABC):
       - Timeout por requisição
       - Logging estruturado de cada chamada
       - Conversão de exceções do requests em APIClientError
-
-    Uso como context manager (recomendado):
-        with IBGEClient() as client:
-            data = client.get_estados()
     """
 
     def __init__(self, base_url: str) -> None:
@@ -319,8 +315,6 @@ class IBGEClient(BaseAPIClient):
         https://servicodados.ibge.gov.br/api/docs
 
     Endpoints implementados:
-        GET /localidades/estados                   → lista de UFs
-        GET /localidades/estados/{uf}/municipios   → municípios de uma UF
         GET /localidades/municipios                → todos os municípios do Brasil
         GET /agregados                             → catálogo de pesquisas do IBGE
         GET /agregados/{id}/periodos               → períodos disponíveis
@@ -347,22 +341,6 @@ class IBGEClient(BaseAPIClient):
 
     # -- Localidades ---------------------------------------------------------
 
-    def get_estados(self) -> list[dict[str, Any]]:
-        """
-        Retorna a lista de todos os estados (UFs) do Brasil.
-
-        Endpoint: GET /localidades/estados
-
-        Returns:
-            list[dict]: cada item contém id, sigla, nome e região.
-
-        Exemplo de retorno:
-            [{"id": 11, "sigla": "RO", "nome": "Rondônia", "regiao": {...}}, ...]
-        """
-        logger.info("IBGEClient: buscando estados...")
-        data: list[dict[str, Any]] = self._get("/localidades/estados")
-        logger.info("IBGEClient: %d estado(s) retornado(s).", len(data))
-        return data
 
     def get_municipios_por_uf(self, uf_id: int | str) -> list[dict[str, Any]]:
         """
